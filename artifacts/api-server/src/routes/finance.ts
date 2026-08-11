@@ -11,7 +11,11 @@ const router: IRouter = Router();
 
 const YAHOO_CHART_URL = "https://query1.finance.yahoo.com/v8/finance/chart";
 const QUOTE_CACHE_TTL_MS = 15_000;
-const HISTORY_CACHE_TTL_MS = 60_000;
+const HISTORY_CACHE_TTL_MS = 30_000;
+const STALE_CACHE_MAX_AGE_MS = 5 * 60_000;
+const UPSTREAM_TIMEOUT_MS = 8_000;
+const MAX_UPSTREAM_ATTEMPTS = 3;
+const MAX_CACHE_ENTRIES = 500;
 
 type YahooChartResult = {
   meta?: {
@@ -45,8 +49,20 @@ type YahooChartPayload = {
   };
 };
 
-type CacheEntry = { expiresAt: number; payload: YahooChartResult };
+type CacheEntry = {
+  expiresAt: number;
+  staleUntil: number;
+  updatedAt: number;
+  payload: YahooChartResult;
+};
+type ChartFetchResult = {
+  payload: YahooChartResult;
+  stale: boolean;
+  updatedAt: number;
+};
+
 const cache = new Map<string, CacheEntry>();
+const inFlight = new Map<string, Promise<ChartFetchResult>>();
 
 function getSymbolParam(req: { params: Record<string, string | string[]> }): string {
   const raw = req.params.symbol;
@@ -76,46 +92,134 @@ function getLatestValidIndex(timestamps: unknown[], closes: unknown[]): number {
   return -1;
 }
 
+function setMarketDataHeaders(
+  res: { setHeader(name: string, value: string): void },
+  result: ChartFetchResult,
+) {
+  res.setHeader("Cache-Control", "private, max-age=15");
+  res.setHeader("X-Market-Data-Status", result.stale ? "stale" : "fresh");
+  res.setHeader("X-Market-Data-Updated-At", new Date(result.updatedAt).toISOString());
+}
+
+function rememberCache(cacheKey: string, payload: YahooChartResult, ttlMs: number) {
+  if (cache.size >= MAX_CACHE_ENTRIES && !cache.has(cacheKey)) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey) cache.delete(oldestKey);
+  }
+
+  const now = Date.now();
+  cache.set(cacheKey, {
+    expiresAt: now + ttlMs,
+    staleUntil: now + STALE_CACHE_MAX_AGE_MS,
+    updatedAt: now,
+    payload,
+  });
+}
+
+class YahooUpstreamError extends Error {
+  constructor(
+    message: string,
+    readonly retryable: boolean,
+  ) {
+    super(message);
+    this.name = "YahooUpstreamError";
+  }
+}
+
+async function fetchChartFromYahoo(url: string): Promise<YahooChartResult> {
+  let lastError: unknown;
+
+  for (let attempt = 1; attempt <= MAX_UPSTREAM_ATTEMPTS; attempt += 1) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
+
+    try {
+      const response = await fetch(url, {
+        signal: controller.signal,
+        headers: {
+          Accept: "application/json",
+          "User-Agent": "Mozilla/5.0 (compatible; YahooFinanceDataService/1.0)",
+        },
+      });
+
+      let payload: YahooChartPayload;
+      try {
+        payload = (await response.json()) as YahooChartPayload;
+      } catch {
+        throw new YahooUpstreamError("Yahoo Finance returned an invalid response", true);
+      }
+
+      const result = payload.chart?.result?.[0];
+      if (!response.ok || !result) {
+        const description = asString(payload.chart?.error?.description);
+        throw new YahooUpstreamError(
+          description ?? `Yahoo Finance returned HTTP ${response.status}`,
+          response.status === 408 || response.status === 429 || response.status >= 500,
+        );
+      }
+
+      return result;
+    } catch (error) {
+      lastError = error;
+      const normalized =
+        error instanceof YahooUpstreamError
+          ? error
+          : new YahooUpstreamError(
+              error instanceof DOMException && error.name === "AbortError"
+                ? `Yahoo Finance request timed out after ${UPSTREAM_TIMEOUT_MS / 1000}s`
+                : `Yahoo Finance request failed: ${error instanceof Error ? error.message : "network error"}`,
+              true,
+            );
+
+      if (!normalized.retryable || attempt === MAX_UPSTREAM_ATTEMPTS) {
+        throw normalized;
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, 250 * 2 ** (attempt - 1)));
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  throw lastError instanceof Error ? lastError : new Error("Yahoo Finance request failed");
+}
+
 async function fetchChart(
   symbol: string,
   range: string,
   interval: string,
   ttlMs: number,
-): Promise<YahooChartResult> {
+): Promise<ChartFetchResult> {
   const cacheKey = `${symbol}:${range}:${interval}`;
+  const now = Date.now();
   const cached = cache.get(cacheKey);
-  if (cached && cached.expiresAt > Date.now()) {
-    return cached.payload;
+  if (cached && cached.expiresAt > now) {
+    return { payload: cached.payload, stale: false, updatedAt: cached.updatedAt };
   }
 
   const url = `${YAHOO_CHART_URL}/${encodeURIComponent(symbol)}?range=${encodeURIComponent(range)}&interval=${encodeURIComponent(interval)}&events=div%2Csplits`;
-  let response: Response;
-  try {
-    response = await fetch(url, {
-      headers: {
-        Accept: "application/json",
-        "User-Agent": "Mozilla/5.0 (compatible; YahooFinanceDataService/1.0)",
-      },
-    });
-  } catch (error) {
-    throw new Error(`Yahoo Finance request failed: ${error instanceof Error ? error.message : "network error"}`);
-  }
+  const existingRequest = inFlight.get(cacheKey);
+  if (existingRequest) return existingRequest;
 
-  let payload: YahooChartPayload;
-  try {
-    payload = (await response.json()) as YahooChartPayload;
-  } catch {
-    throw new Error("Yahoo Finance returned an invalid response");
-  }
+  const request = (async (): Promise<ChartFetchResult> => {
+    try {
+      const payload = await fetchChartFromYahoo(url);
+      const updatedAt = Date.now();
+      rememberCache(cacheKey, payload, ttlMs);
+      return { payload, stale: false, updatedAt };
+    } catch (error) {
+      const fallback = cache.get(cacheKey);
+      if (fallback && fallback.staleUntil > Date.now()) {
+        return { payload: fallback.payload, stale: true, updatedAt: fallback.updatedAt };
+      }
+      throw error;
+    } finally {
+      inFlight.delete(cacheKey);
+    }
+  })();
 
-  const result = payload.chart?.result?.[0];
-  if (!response.ok || !result) {
-    const description = asString(payload.chart?.error?.description);
-    throw new Error(description ?? `Yahoo Finance returned HTTP ${response.status}`);
-  }
-
-  cache.set(cacheKey, { expiresAt: Date.now() + ttlMs, payload: result });
-  return result;
+  inFlight.set(cacheKey, request);
+  return request;
 }
 
 function getSeries(result: YahooChartResult) {
@@ -140,9 +244,10 @@ router.get("/finance/quote/:symbol", async (req, res): Promise<void> => {
 
   const symbol = getSymbolParam(req);
   try {
-    const result = await fetchChart(symbol, "5d", "1d", QUOTE_CACHE_TTL_MS);
-    const series = getSeries(result);
-    const meta = result.meta ?? {};
+    const fetched = await fetchChart(symbol, "5d", "1d", QUOTE_CACHE_TTL_MS);
+    setMarketDataHeaders(res, fetched);
+    const series = getSeries(fetched.payload);
+    const meta = fetched.payload.meta ?? {};
     const index = getLatestValidIndex(series.timestamps, series.closes);
     const price = asNumber(meta.regularMarketPrice) ?? asNumber(series.closes[index]);
     const previousClose =
@@ -190,8 +295,9 @@ router.get("/finance/history/:symbol", async (req, res): Promise<void> => {
   const interval = queryParams.data.interval;
 
   try {
-    const result = await fetchChart(symbol, range, interval, HISTORY_CACHE_TTL_MS);
-    const series = getSeries(result);
+    const fetched = await fetchChart(symbol, range, interval, HISTORY_CACHE_TTL_MS);
+    setMarketDataHeaders(res, fetched);
+    const series = getSeries(fetched.payload);
     const candles = series.timestamps.flatMap((timestamp, index) => {
       const parsedTimestamp = asTimestamp(timestamp);
       return parsedTimestamp
@@ -208,8 +314,8 @@ router.get("/finance/history/:symbol", async (req, res): Promise<void> => {
 
     const data = GetFinanceHistoryResponse.parse({
       symbol,
-      exchange: asString(result.meta?.exchangeName),
-      currency: asString(result.meta?.currency),
+      exchange: asString(fetched.payload.meta?.exchangeName),
+      currency: asString(fetched.payload.meta?.currency),
       interval,
       range,
       candles,

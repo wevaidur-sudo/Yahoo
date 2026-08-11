@@ -1,4 +1,4 @@
-import { type FormEvent, type ReactNode, useMemo, useState } from 'react';
+import { type FormEvent, type ReactNode, useEffect, useMemo, useState } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import {
   Activity,
@@ -60,6 +60,8 @@ const RANGES: { label: string; value: GetFinanceHistoryRange }[] = [
 const INTERVALS: { label: string; value: GetFinanceHistoryInterval }[] = [
   { label: '5m', value: '5m' }, { label: '15m', value: '15m' }, { label: '1h', value: '1h' }, { label: '1D', value: '1d' },
 ];
+const QUOTE_REFRESH_MS = 15_000;
+const HISTORY_REFRESH_MS = 30_000;
 
 function formatPrice(value: number | null | undefined, currency = '₹') {
   if (value === null || value === undefined || Number.isNaN(value)) return '—';
@@ -160,16 +162,42 @@ function Home() {
   const [showLevels, setShowLevels] = useState(true);
   const [mobileRail, setMobileRail] = useState(false);
   const [activeRail, setActiveRail] = useState('Chart');
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1_000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   const historyParams = useMemo(() => ({ range, interval }), [range, interval]);
   const quoteQuery = useGetFinanceQuote(activeSymbol, {
-    query: { queryKey: getGetFinanceQuoteQueryKey(activeSymbol), staleTime: 30_000, refetchInterval: autoRefresh ? 30_000 : false },
+    query: {
+      queryKey: getGetFinanceQuoteQueryKey(activeSymbol),
+      staleTime: QUOTE_REFRESH_MS,
+      refetchInterval: autoRefresh ? QUOTE_REFRESH_MS : false,
+      refetchIntervalInBackground: true,
+      retry: 2,
+      retryDelay: (attempt) => Math.min(1_000 * 2 ** attempt, 4_000),
+    },
   });
   const historyQuery = useGetFinanceHistory(activeSymbol, historyParams, {
-    query: { queryKey: getGetFinanceHistoryQueryKey(activeSymbol, historyParams), staleTime: 60_000, refetchInterval: autoRefresh ? 60_000 : false },
+    query: {
+      queryKey: getGetFinanceHistoryQueryKey(activeSymbol, historyParams),
+      staleTime: HISTORY_REFRESH_MS,
+      refetchInterval: autoRefresh ? HISTORY_REFRESH_MS : false,
+      refetchIntervalInBackground: true,
+      retry: 2,
+      retryDelay: (attempt) => Math.min(1_000 * 2 ** attempt, 4_000),
+    },
   });
   const healthQuery = useHealthCheck({
-    query: { queryKey: getHealthCheckQueryKey(), staleTime: 30_000, refetchInterval: autoRefresh ? 30_000 : false },
+    query: {
+      queryKey: getHealthCheckQueryKey(),
+      staleTime: HISTORY_REFRESH_MS,
+      refetchInterval: autoRefresh ? HISTORY_REFRESH_MS : false,
+      refetchIntervalInBackground: true,
+      retry: 1,
+    },
   });
 
   const quote = quoteQuery.data;
@@ -195,6 +223,10 @@ function Home() {
   const lastCandle = candles[candles.length - 1];
   const changePositive = (quote?.change ?? 0) >= 0;
   const formattedTime = quote?.marketTime ? new Date(quote.marketTime).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }) : 'Awaiting tape';
+  const quoteAgeSeconds = quoteQuery.dataUpdatedAt ? Math.max(0, Math.floor((now - quoteQuery.dataUpdatedAt) / 1_000)) : null;
+  const quoteIsStale = quoteAgeSeconds !== null && quoteAgeSeconds > QUOTE_REFRESH_MS / 1_000 * 2;
+  const historyHasData = history !== undefined && candles.length > 0;
+  const dataStatus = quoteQuery.isError || historyQuery.isError ? 'Degraded' : quoteIsStale ? 'Stale' : quoteQuery.isFetching || historyQuery.isFetching ? 'Updating' : 'Fresh';
 
   const submitSymbol = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -269,7 +301,8 @@ function Home() {
                 <div className="mb-2 flex flex-wrap items-center gap-2">
                   <span className="rounded bg-[hsl(var(--primary))] px-2 py-1 font-mono text-[10px] font-semibold uppercase tracking-widest text-[hsl(var(--primary-foreground))]" data-testid="text-exchange">{quote?.exchange ?? history?.exchange ?? 'MARKET'}</span>
                   <span className="font-mono text-[10px] uppercase tracking-[.18em] text-muted-foreground">{quote?.quoteType ?? 'EQUITY'} · {currency}</span>
-                  {healthQuery.data?.status && <span className="ml-1 inline-flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-wider text-[hsl(var(--chart-5))]" data-testid="status-api-health"><span className="h-1.5 w-1.5 rounded-full bg-[hsl(var(--chart-5))]" /> Data link {healthQuery.data.status}</span>}
+                   {healthQuery.data?.status && <span className="ml-1 inline-flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-wider text-[hsl(var(--chart-5))]" data-testid="status-api-health"><span className="h-1.5 w-1.5 rounded-full bg-[hsl(var(--chart-5))]" /> Data link {healthQuery.data.status}</span>}
+                   <span className={`ml-1 inline-flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-wider ${dataStatus === 'Degraded' || dataStatus === 'Stale' ? 'text-[hsl(var(--destructive))]' : dataStatus === 'Updating' ? 'text-[hsl(var(--accent-foreground))]' : 'text-[hsl(var(--chart-5))]'}`} data-testid="status-market-data"><span className={`h-1.5 w-1.5 rounded-full ${dataStatus === 'Degraded' || dataStatus === 'Stale' ? 'bg-[hsl(var(--destructive))]' : dataStatus === 'Updating' ? 'animate-pulse bg-[hsl(var(--accent))]' : 'bg-[hsl(var(--chart-5))]'}`} /> {dataStatus}</span>
                 </div>
                 <div className="flex items-baseline gap-3">
                   <h1 className="font-display text-3xl font-bold tracking-[-.04em] md:text-4xl" data-testid="text-active-symbol">{activeSymbol}</h1>
@@ -278,7 +311,7 @@ function Home() {
                 <div className="mt-1 flex items-center gap-3">
                   {isQuoteLoading ? <div className="h-8 w-32 animate-pulse rounded bg-muted" data-testid="loading-quote-price" /> : <span className="font-mono text-2xl font-semibold tracking-tight" data-testid="text-current-price">{formatPrice(quote?.price, currency)}</span>}
                   {!isQuoteLoading && <span className={`inline-flex items-center gap-1 font-mono text-sm font-medium ${changePositive ? 'text-[hsl(var(--primary))]' : 'text-[hsl(var(--destructive))]'}`} data-testid="text-quote-change">{changePositive ? <ArrowUpRight className="h-4 w-4" /> : <ArrowDownRight className="h-4 w-4" />}{quote?.change !== null && quote?.change !== undefined ? `${quote.change >= 0 ? '+' : ''}${quote.change.toFixed(2)} (${quote.changePercent?.toFixed(2) ?? '—'}%)` : '—'}</span>}
-                  <span className="font-mono text-[10px] text-muted-foreground">as of {formattedTime}</span>
+                   <span className="font-mono text-[10px] text-muted-foreground" data-testid="text-quote-freshness">as of {formattedTime}{quoteAgeSeconds !== null ? ` · updated ${quoteAgeSeconds}s ago` : ''}</span>
                 </div>
               </div>
               <div className="flex flex-wrap gap-2">
@@ -318,10 +351,10 @@ function Home() {
                   <div className="flex items-center gap-2"><BarChart3 className="h-4 w-4 text-[hsl(var(--primary))]" /><h2 className="font-display text-sm font-semibold">Price structure</h2><span className="font-mono text-[10px] text-muted-foreground">{candles.length ? `${candles.length} candles` : 'OHLC'}</span></div>
                   <div className="flex items-center gap-3 font-mono text-[9px] uppercase tracking-wider text-muted-foreground"><span className="flex items-center gap-1.5"><span className="h-2 w-2 rounded-sm bg-[hsl(var(--primary))]" /> Up</span><span className="flex items-center gap-1.5"><span className="h-2 w-2 rounded-sm bg-[hsl(var(--destructive))]" /> Down</span></div>
                 </div>
-                <div className="terminal-grid p-3 md:p-5">{isHistoryLoading ? <ChartSkeleton /> : historyQuery.isError ? <div className="flex h-[420px] flex-col items-center justify-center text-center" data-testid="error-history"><CircleAlert className="mb-3 h-8 w-8 text-[hsl(var(--destructive))]" /><p className="font-display text-sm font-semibold">History unavailable</p><p className="mt-1 max-w-xs text-xs text-muted-foreground">The data provider did not return candles for {activeSymbol}.</p><button type="button" onClick={() => void historyQuery.refetch()} className="mt-4 rounded-md border border-border bg-card px-3 py-2 font-mono text-[10px] font-semibold uppercase tracking-wider hover:bg-muted" data-testid="button-retry-history">Retry history</button></div> : candles.length === 0 ? <ChartEmpty message="Choose another range or instrument to build the price map." /> : <PriceChart candles={candles} levels={showLevels ? levels : []} currency={currency} />}</div>
+                 <div className="terminal-grid p-3 md:p-5">{isHistoryLoading ? <ChartSkeleton /> : historyQuery.isError && !historyHasData ? <div className="flex h-[420px] flex-col items-center justify-center text-center" data-testid="error-history"><CircleAlert className="mb-3 h-8 w-8 text-[hsl(var(--destructive))]" /><p className="font-display text-sm font-semibold">History unavailable</p><p className="mt-1 max-w-xs text-xs text-muted-foreground">The data provider did not return candles for {activeSymbol}.</p><button type="button" onClick={() => void historyQuery.refetch()} className="mt-4 rounded-md border border-border bg-card px-3 py-2 font-mono text-[10px] font-semibold uppercase tracking-wider hover:bg-muted" data-testid="button-retry-history">Retry history</button></div> : candles.length === 0 ? <ChartEmpty message="Choose another range or instrument to build the price map." /> : <PriceChart candles={candles} levels={showLevels ? levels : []} currency={currency} />}</div>
                 <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border px-4 py-3">
-                  <div className="flex items-center gap-2 font-mono text-[10px] text-muted-foreground"><Activity className="h-3.5 w-3.5 text-[hsl(var(--chart-5))]" /><span data-testid="text-last-candle">{lastCandle?.timestamp ? `Last candle ${new Date(lastCandle.timestamp).toLocaleString('en-IN', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })}` : 'Waiting for candle close'}</span></div>
-                  <div className="flex items-center gap-3 font-mono text-[10px] text-muted-foreground"><span>Auto levels {showLevels ? 'on' : 'off'}</span><span className="h-1 w-1 rounded-full bg-[hsl(var(--accent))]" /><span>Context first</span></div>
+                   <div className="flex items-center gap-2 font-mono text-[10px] text-muted-foreground"><Activity className="h-3.5 w-3.5 text-[hsl(var(--chart-5))]" /><span data-testid="text-last-candle">{lastCandle?.timestamp ? `Last candle ${new Date(lastCandle.timestamp).toLocaleString('en-IN', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })}` : 'Waiting for candle close'}{historyQuery.isFetching ? ' · syncing' : ''}</span></div>
+                   <div className="flex items-center gap-3 font-mono text-[10px] text-muted-foreground"><span>Auto levels {showLevels ? 'on' : 'off'}</span><span className="h-1 w-1 rounded-full bg-[hsl(var(--accent))]" /><span>{autoRefresh ? `Quote ${QUOTE_REFRESH_MS / 1_000}s · chart ${HISTORY_REFRESH_MS / 1_000}s` : 'Manual refresh'}</span></div>
                 </div>
               </section>
 
@@ -337,7 +370,7 @@ function Home() {
                   <div className="space-y-3">
                     <div className="flex items-center justify-between"><span className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground">Bias</span><span className={`rounded px-2 py-1 font-mono text-[10px] font-semibold uppercase ${changePositive ? 'bg-[hsl(var(--primary)/.11)] text-[hsl(var(--primary))]' : 'bg-[hsl(var(--destructive)/.1)] text-[hsl(var(--destructive))]'}`} data-testid="text-market-bias">{changePositive ? 'Constructive' : 'Under pressure'}</span></div>
                     <div className="flex items-center justify-between"><span className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground">Session range</span><span className="font-mono text-xs font-semibold" data-testid="text-session-range">{quote?.dayHigh && quote?.dayLow ? `${((quote.dayHigh - quote.dayLow) / quote.dayLow * 100).toFixed(2)}%` : '—'}</span></div>
-                    <div className="flex items-center justify-between"><span className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground">Data freshness</span><span className="flex items-center gap-1.5 font-mono text-[10px] text-[hsl(var(--chart-5))]" data-testid="status-data-freshness"><span className="h-1.5 w-1.5 rounded-full bg-[hsl(var(--chart-5))]" /> {autoRefresh ? 'Streaming' : 'Manual'}</span></div>
+                     <div className="flex items-center justify-between"><span className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground">Data freshness</span><span className={`flex items-center gap-1.5 font-mono text-[10px] ${dataStatus === 'Degraded' || dataStatus === 'Stale' ? 'text-[hsl(var(--destructive))]' : 'text-[hsl(var(--chart-5))]'}`} data-testid="status-data-freshness"><span className={`h-1.5 w-1.5 rounded-full ${dataStatus === 'Updating' ? 'animate-pulse bg-[hsl(var(--accent))]' : dataStatus === 'Degraded' || dataStatus === 'Stale' ? 'bg-[hsl(var(--destructive))]' : 'bg-[hsl(var(--chart-5))]'}`} /> {dataStatus}{autoRefresh ? ` · ${QUOTE_REFRESH_MS / 1_000}s quote cycle` : ' · manual'}</span></div>
                   </div>
                 </section>
               </aside>

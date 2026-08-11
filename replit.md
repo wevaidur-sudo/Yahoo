@@ -5,9 +5,17 @@ An API service that fetches current quotes and historical OHLCV candles from Yah
 ## Run & Operate
 
 - `pnpm --filter @workspace/api-server run dev` — run the API server
+- `PORT=18169 BASE_PATH=/ pnpm --filter @workspace/price-action-terminal run dev` — run the price action terminal
+- Replit workflows: **API Server** and **Price Action Terminal**
 - `pnpm run typecheck` — full typecheck across all packages
 - `pnpm run build` — typecheck + build all packages
 - `pnpm --filter @workspace/api-spec run codegen` — regenerate API hooks and Zod schemas from the OpenAPI spec
+
+The terminal refreshes quote data every 15 seconds and candle history every 30 seconds when
+Live mode is enabled. It shows the client update age and degraded/stale states rather than
+claiming millisecond-level real-time data. The API uses an 8-second upstream timeout,
+bounded retries, in-flight request de-duplication, a bounded in-memory cache, and up to
+five minutes of stale data when Yahoo Finance is temporarily unavailable.
 
 ## Stack
 

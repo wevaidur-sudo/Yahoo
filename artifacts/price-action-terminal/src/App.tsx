@@ -1,4 +1,4 @@
-import { type FormEvent, type ReactNode, useEffect, useMemo, useState } from 'react';
+import { type FormEvent, type PointerEvent as ReactPointerEvent, type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import {
   Activity,
@@ -13,8 +13,11 @@ import {
   Gauge,
   Layers3,
   LayoutDashboard,
+  Maximize2,
   Menu,
+  Minimize2,
   RefreshCw,
+  RotateCcw,
   Search,
   Settings2,
   ShieldCheck,
@@ -24,6 +27,8 @@ import {
   TrendingUp,
   Wifi,
   X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import {
   getGetFinanceHistoryQueryKey,
@@ -56,9 +61,11 @@ const INSTRUMENTS = ['RELIANCE.NS', '^NSEI', 'NIFTYBANK.NS', 'AAPL', 'SPY'];
 const RANGES: { label: string; value: GetFinanceHistoryRange }[] = [
   { label: '1D', value: '1d' }, { label: '5D', value: '5d' }, { label: '1M', value: '1mo' },
   { label: '3M', value: '3mo' }, { label: '6M', value: '6mo' }, { label: '1Y', value: '1y' },
+  { label: '2Y', value: '2y' }, { label: '5Y', value: '5y' }, { label: 'MAX', value: 'max' },
 ];
 const INTERVALS: { label: string; value: GetFinanceHistoryInterval }[] = [
-  { label: '5m', value: '5m' }, { label: '15m', value: '15m' }, { label: '1h', value: '1h' }, { label: '1D', value: '1d' },
+  { label: '5m', value: '5m' }, { label: '15m', value: '15m' }, { label: '1h', value: '1h' },
+  { label: '1D', value: '1d' }, { label: '1W', value: '1wk' }, { label: '1M', value: '1mo' },
 ];
 const QUOTE_REFRESH_MS = 15_000;
 const HISTORY_REFRESH_MS = 30_000;
@@ -90,14 +97,34 @@ function ChartEmpty({ message }: { message: string }) {
   );
 }
 
-function PriceChart({ candles, levels, currency }: { candles: FinanceCandle[]; levels: Level[]; currency: string }) {
+function PriceChart({
+  candles,
+  levels,
+  currency,
+  wide,
+  onToggleWide,
+}: {
+  candles: FinanceCandle[];
+  levels: Level[];
+  currency: string;
+  wide: boolean;
+  onToggleWide: () => void;
+}) {
   const [hovered, setHovered] = useState<number | null>(null);
+  const [zoom, setZoom] = useState(1);
+  const [start, setStart] = useState(0);
+  const pointers = useRef(new Map<number, { x: number; y: number }>());
+  const dragOrigin = useRef<{ x: number; start: number } | null>(null);
+  const pinchDistance = useRef<number | null>(null);
   const chart = useMemo(() => {
-    const width = 980;
-    const height = 454;
-    const plot = { left: 14, right: 76, top: 22, bottom: 42 };
+    const width = wide ? 1400 : 980;
+    const height = wide ? 540 : 454;
+    const plot = { left: 14, right: 92, top: 22, bottom: 86 };
     const valid = candles.filter((c) => c.open !== null && c.high !== null && c.low !== null && c.close !== null);
     if (!valid.length) return null;
+    const visibleCount = Math.max(20, Math.min(valid.length, Math.round(valid.length / zoom)));
+    const safeStart = Math.min(Math.max(0, start), Math.max(0, valid.length - visibleCount));
+    const visible = valid.slice(safeStart, safeStart + visibleCount);
     const highs = valid.map((c) => c.high as number);
     const lows = valid.map((c) => c.low as number);
     const max = Math.max(...highs);
@@ -105,50 +132,117 @@ function PriceChart({ candles, levels, currency }: { candles: FinanceCandle[]; l
     const pad = Math.max((max - min) * 0.08, max * 0.002);
     const hi = max + pad;
     const lo = min - pad;
-    const x = (i: number) => plot.left + (i / Math.max(valid.length - 1, 1)) * (width - plot.left - plot.right);
+    const x = (i: number) => plot.left + (i / Math.max(visible.length - 1, 1)) * (width - plot.left - plot.right);
     const y = (price: number) => plot.top + ((hi - price) / (hi - lo)) * (height - plot.top - plot.bottom);
-    return { valid, width, height, plot, hi, lo, x, y };
-  }, [candles]);
+    const volumeMax = Math.max(...visible.map((c) => c.volume ?? 0), 1);
+    return { valid, visible, visibleCount, safeStart, width, height, plot, hi, lo, x, y, volumeMax };
+  }, [candles, start, wide, zoom]);
 
   if (!chart) return <ChartEmpty message="The selected instrument returned no usable OHLC candles." />;
-  const step = (chart.width - chart.plot.left - chart.plot.right) / Math.max(chart.valid.length - 1, 1);
+  const step = (chart.width - chart.plot.left - chart.plot.right) / Math.max(chart.visible.length - 1, 1);
   const candleWidth = Math.max(3, Math.min(12, step * 0.56));
-  const times = chart.valid.filter((_, i) => i % Math.max(1, Math.floor(chart.valid.length / 5)) === 0);
+  const times = chart.visible.filter((_, i) => i % Math.max(1, Math.floor(chart.visible.length / (wide ? 9 : 6))) === 0);
+  const volumeTop = chart.height - 70;
+  const volumeBottom = chart.height - 43;
+  const resetZoom = () => {
+    setZoom(1);
+    setStart(0);
+  };
+  const adjustZoom = (direction: 'in' | 'out') => {
+    const next = direction === 'in' ? Math.min(8, zoom * 1.35) : Math.max(1, zoom / 1.35);
+    const nextCount = Math.max(20, Math.min(chart.valid.length, Math.round(chart.valid.length / next)));
+    const anchor = chart.safeStart + chart.visibleCount / 2;
+    setStart(Math.max(0, Math.min(chart.valid.length - nextCount, Math.round(anchor - nextCount / 2))));
+    setZoom(next);
+  };
+  const handlePointerDown = (event: ReactPointerEvent<SVGSVGElement>) => {
+    event.currentTarget.setPointerCapture(event.pointerId);
+    pointers.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    if (pointers.current.size === 1) dragOrigin.current = { x: event.clientX, start: chart.safeStart };
+    if (pointers.current.size === 2) {
+      const values = [...pointers.current.values()];
+      pinchDistance.current = Math.hypot(values[0].x - values[1].x, values[0].y - values[1].y);
+      dragOrigin.current = null;
+    }
+  };
+  const handlePointerMove = (event: ReactPointerEvent<SVGSVGElement>) => {
+    if (!pointers.current.has(event.pointerId)) return;
+    pointers.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    if (pointers.current.size === 2 && pinchDistance.current) {
+      const values = [...pointers.current.values()];
+      const distance = Math.hypot(values[0].x - values[1].x, values[0].y - values[1].y);
+      if (Math.abs(distance - pinchDistance.current) > 8) {
+        adjustZoom(distance > pinchDistance.current ? 'in' : 'out');
+        pinchDistance.current = distance;
+      }
+      return;
+    }
+    if (!dragOrigin.current) return;
+    const delta = dragOrigin.current.x - event.clientX;
+    const candlesPerPixel = chart.visibleCount / Math.max(chart.width - chart.plot.left - chart.plot.right, 1);
+    setStart(Math.max(0, Math.min(chart.valid.length - chart.visibleCount, Math.round(dragOrigin.current.start + delta * candlesPerPixel))));
+  };
+  const clearPointer = (event: ReactPointerEvent<SVGSVGElement>) => {
+    pointers.current.delete(event.pointerId);
+    if (pointers.current.size < 2) pinchDistance.current = null;
+    if (pointers.current.size === 0) dragOrigin.current = null;
+  };
+  const hoveredCandle = hovered === null ? null : chart.visible[hovered];
 
   return (
-    <div className="chart-scroll overflow-x-auto" data-testid="chart-price">
-      <svg viewBox={`0 0 ${chart.width} ${chart.height}`} className="h-auto min-w-[680px] w-full" role="img" aria-label={`Candlestick chart for ${chart.valid.length} candles`}>
-        <defs>
-          <linearGradient id="chartWash" x1="0" x2="0" y1="0" y2="1">
-            <stop offset="0" stopColor="hsl(188 79% 34% / .09)" />
-            <stop offset="1" stopColor="hsl(188 79% 34% / 0)" />
-          </linearGradient>
-        </defs>
-        {[0, 1, 2, 3, 4].map((tick) => {
-          const price = chart.lo + ((chart.hi - chart.lo) * tick) / 4;
-          const y = chart.y(price);
-          return <g key={tick}><line x1={chart.plot.left} x2={chart.width - chart.plot.right + 5} y1={y} y2={y} stroke="hsl(216 20% 84% / .8)" strokeDasharray="2 5" /><text x={chart.width - chart.plot.right + 13} y={y + 4} className="fill-[hsl(var(--muted-foreground))] font-mono text-[11px]">{formatPrice(price, currency)}</text></g>;
-        })}
-        <path d={`M ${chart.plot.left} ${chart.height - chart.plot.bottom} ${chart.valid.map((c, i) => `L ${chart.x(i)} ${chart.y(c.close as number)}`).join(' ')}`} fill="url(#chartWash)" stroke="none" opacity=".8" />
-        {levels.map((level) => {
-          const y = chart.y(level.price);
-          return <g key={level.label}><line x1={chart.plot.left} x2={chart.width - chart.plot.right + 6} y1={y} y2={y} stroke={level.tone === 'coral' ? 'hsl(4 68% 53% / .85)' : level.tone === 'amber' ? 'hsl(34 89% 56% / .95)' : 'hsl(188 79% 34% / .82)'} strokeDasharray={level.label === 'ENTRY' ? '7 4' : '3 4'} /><rect x={chart.width - chart.plot.right + 7} y={y - 11} width="62" height="20" rx="3" fill={level.tone === 'coral' ? 'hsl(4 68% 53%)' : level.tone === 'amber' ? 'hsl(34 89% 56%)' : 'hsl(188 79% 34%)'} /><text x={chart.width - chart.plot.right + 12} y={y + 3} className="fill-[hsl(var(--primary-foreground))] font-mono text-[9px] font-semibold">{level.label}</text></g>;
-        })}
-        {chart.valid.map((c, i) => {
-          const rising = (c.close as number) >= (c.open as number);
-          const x = chart.x(i);
-          const openY = chart.y(c.open as number);
-          const closeY = chart.y(c.close as number);
-          const highY = chart.y(c.high as number);
-          const lowY = chart.y(c.low as number);
-          return <g key={`${c.timestamp}-${i}`} onMouseEnter={() => setHovered(i)} onMouseLeave={() => setHovered(null)} className="cursor-crosshair">
-            <line x1={x} x2={x} y1={highY} y2={lowY} stroke={rising ? 'hsl(188 79% 34%)' : 'hsl(4 68% 53%)'} strokeWidth="1.3" />
-            <rect x={x - candleWidth / 2} y={Math.min(openY, closeY)} width={candleWidth} height={Math.max(1.8, Math.abs(closeY - openY))} fill={rising ? 'hsl(188 79% 34%)' : 'hsl(4 68% 53%)'} opacity={hovered === i ? 1 : .86} />
-            {hovered === i && <g><line x1={x} x2={x} y1={chart.plot.top} y2={chart.height - chart.plot.bottom} stroke="hsl(221 33% 16% / .22)" strokeDasharray="2 3" /><rect x={Math.min(x + 8, chart.width - 188)} y="7" width="178" height="46" rx="4" fill="hsl(220 36% 17%)" /><text x={Math.min(x + 18, chart.width - 178)} y="24" className="fill-[hsl(42 37% 98%)] font-mono text-[10px]">{new Date(c.timestamp).toLocaleDateString('en-IN')}</text><text x={Math.min(x + 18, chart.width - 178)} y="40" className="fill-[hsl(188 79% 70%)] font-mono text-[10px]">O {formatPrice(c.open, currency)} · H {formatPrice(c.high, currency)}</text></g>}
-          </g>;
-        })}
-        {times.map((c) => <text key={c.timestamp} x={chart.x(chart.valid.indexOf(c))} y={chart.height - 14} textAnchor="middle" className="fill-[hsl(var(--muted-foreground))] font-mono text-[10px]">{new Date(c.timestamp).toLocaleDateString('en-IN', { day: '2-digit', month: 'short' })}</text>)}
-      </svg>
+    <div className="relative" data-testid="chart-price">
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-2 px-1">
+        <div className="flex items-center gap-1.5 font-mono text-[9px] uppercase tracking-wider text-muted-foreground">
+          <span className="rounded bg-[hsl(var(--foreground)/.06)] px-2 py-1 text-foreground">{Math.round(zoom * 100)}% view</span>
+          <span>Drag to pan · wheel / pinch to zoom</span>
+        </div>
+        <div className="flex items-center gap-1 rounded-md border border-border bg-card/80 p-0.5 shadow-sm">
+          <button type="button" onClick={() => adjustZoom('out')} className="flex h-7 w-7 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground" aria-label="Zoom out" data-testid="button-chart-zoom-out"><ZoomOut className="h-3.5 w-3.5" /></button>
+          <button type="button" onClick={resetZoom} className="flex h-7 items-center gap-1 rounded px-2 font-mono text-[9px] font-semibold uppercase text-muted-foreground hover:bg-muted hover:text-foreground" aria-label="Reset chart view" data-testid="button-chart-reset"><RotateCcw className="h-3 w-3" /> Reset</button>
+          <button type="button" onClick={() => adjustZoom('in')} className="flex h-7 w-7 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground" aria-label="Zoom in" data-testid="button-chart-zoom-in"><ZoomIn className="h-3.5 w-3.5" /></button>
+          <button type="button" onClick={onToggleWide} className="ml-1 flex h-7 items-center gap-1 rounded border-l border-border px-2 font-mono text-[9px] font-semibold uppercase text-[hsl(var(--primary))] hover:bg-[hsl(var(--primary)/.08)]" aria-label={wide ? 'Use desk chart layout' : 'Use wide chart layout'} data-testid="button-chart-wide">{wide ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />} {wide ? 'Desk' : 'Wide'}</button>
+        </div>
+      </div>
+      <div className="chart-scroll overflow-x-auto">
+        <svg viewBox={`0 0 ${chart.width} ${chart.height}`} className="h-auto min-w-[760px] w-full touch-none select-none" role="img" aria-label={`Interactive candlestick chart for ${chart.valid.length} candles`} onWheel={(event) => { event.preventDefault(); adjustZoom(event.deltaY < 0 ? 'in' : 'out'); }} onDoubleClick={resetZoom} onPointerDown={handlePointerDown} onPointerMove={handlePointerMove} onPointerUp={clearPointer} onPointerCancel={clearPointer} onPointerLeave={() => setHovered(null)}>
+          <defs>
+            <linearGradient id="chartWash" x1="0" x2="0" y1="0" y2="1">
+              <stop offset="0" stopColor="hsl(188 79% 34% / .09)" />
+              <stop offset="1" stopColor="hsl(188 79% 34% / 0)" />
+            </linearGradient>
+          </defs>
+          {[0, 1, 2, 3, 4].map((tick) => {
+            const price = chart.lo + ((chart.hi - chart.lo) * tick) / 4;
+            const y = chart.y(price);
+            return <g key={tick}><line x1={chart.plot.left} x2={chart.width - chart.plot.right + 5} y1={y} y2={y} stroke="hsl(216 20% 84% / .8)" strokeDasharray="2 5" /><text x={chart.width - chart.plot.right + 13} y={y + 4} className="fill-[hsl(var(--muted-foreground))] font-mono text-[11px]">{formatPrice(price, currency)}</text></g>;
+          })}
+          <path d={`M ${chart.plot.left} ${chart.height - chart.plot.bottom} ${chart.visible.map((c, i) => `L ${chart.x(i)} ${chart.y(c.close as number)}`).join(' ')} L ${chart.x(chart.visible.length - 1)} ${chart.height - chart.plot.bottom} Z`} fill="url(#chartWash)" stroke="none" opacity=".8" />
+          <line x1={chart.plot.left} x2={chart.width - chart.plot.right + 5} y1={volumeTop - 7} y2={volumeTop - 7} stroke="hsl(216 20% 84% / .7)" />
+          <text x={chart.plot.left} y={volumeTop + 8} className="fill-[hsl(var(--muted-foreground))] font-mono text-[9px]">VOLUME</text>
+          {levels.map((level) => {
+            const y = chart.y(level.price);
+            if (y < chart.plot.top || y > chart.height - chart.plot.bottom) return null;
+            return <g key={level.label}><line x1={chart.plot.left} x2={chart.width - chart.plot.right + 6} y1={y} y2={y} stroke={level.tone === 'coral' ? 'hsl(4 68% 53% / .85)' : level.tone === 'amber' ? 'hsl(34 89% 56% / .95)' : 'hsl(188 79% 34% / .82)'} strokeDasharray={level.label === 'ENTRY' ? '7 4' : '3 4'} /><rect x={chart.width - chart.plot.right + 7} y={y - 11} width="62" height="20" rx="3" fill={level.tone === 'coral' ? 'hsl(4 68% 53%)' : level.tone === 'amber' ? 'hsl(34 89% 56%)' : 'hsl(188 79% 34%)'} /><text x={chart.width - chart.plot.right + 12} y={y + 3} className="fill-[hsl(var(--primary-foreground))] font-mono text-[9px] font-semibold">{level.label}</text></g>;
+          })}
+          {chart.visible.map((c, i) => {
+            const rising = (c.close as number) >= (c.open as number);
+            const x = chart.x(i);
+            const openY = chart.y(c.open as number);
+            const closeY = chart.y(c.close as number);
+            const highY = chart.y(c.high as number);
+            const lowY = chart.y(c.low as number);
+            const volumeHeight = c.volume ? ((c.volume / chart.volumeMax) * (volumeBottom - volumeTop)) : 0;
+            return <g key={`${c.timestamp}-${i}`} onMouseEnter={() => setHovered(i)} className="cursor-crosshair">
+              <line x1={x} x2={x} y1={highY} y2={lowY} stroke={rising ? 'hsl(188 79% 34%)' : 'hsl(4 68% 53%)'} strokeWidth="1.3" />
+              <rect x={x - candleWidth / 2} y={Math.min(openY, closeY)} width={candleWidth} height={Math.max(1.8, Math.abs(closeY - openY))} fill={rising ? 'hsl(188 79% 34%)' : 'hsl(4 68% 53%)'} opacity={hovered === i ? 1 : .86} />
+              {volumeHeight > 0 && <rect x={x - candleWidth / 2} y={volumeBottom - volumeHeight} width={candleWidth} height={volumeHeight} fill={rising ? 'hsl(188 79% 34% / .45)' : 'hsl(4 68% 53% / .45)'} />}
+              {hovered === i && <g><line x1={x} x2={x} y1={chart.plot.top} y2={volumeBottom} stroke="hsl(221 33% 16% / .3)" strokeDasharray="2 3" /><line x1={chart.plot.left} x2={chart.width - chart.plot.right + 5} y1={closeY} y2={closeY} stroke="hsl(221 33% 16% / .25)" strokeDasharray="2 3" /><rect x={chart.width - chart.plot.right + 7} y={closeY - 11} width="80" height="20" rx="3" fill="hsl(220 36% 17%)" /><text x={chart.width - chart.plot.right + 12} y={closeY + 3} className="fill-[hsl(42 37% 98%)] font-mono text-[9px]">{formatPrice(c.close, currency)}</text><rect x={Math.min(x + 8, chart.width - 208)} y="7" width="198" height="63" rx="4" fill="hsl(220 36% 17%)" /><text x={Math.min(x + 18, chart.width - 198)} y="24" className="fill-[hsl(42 37% 98%)] font-mono text-[10px]">{new Date(c.timestamp).toLocaleString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })}</text><text x={Math.min(x + 18, chart.width - 198)} y="41" className="fill-[hsl(188 79% 70%)] font-mono text-[10px]">O {formatPrice(c.open, currency)} · H {formatPrice(c.high, currency)}</text><text x={Math.min(x + 18, chart.width - 198)} y="57" className="fill-[hsl(4 78% 72%)] font-mono text-[10px]">L {formatPrice(c.low, currency)} · C {formatPrice(c.close, currency)}</text></g>}
+            </g>;
+          })}
+          {times.map((c) => <text key={c.timestamp} x={chart.x(chart.visible.indexOf(c))} y={chart.height - 14} textAnchor="middle" className="fill-[hsl(var(--muted-foreground))] font-mono text-[10px]">{new Date(c.timestamp).toLocaleDateString('en-IN', { day: '2-digit', month: 'short' })}</text>)}
+        </svg>
+      </div>
+      {hovered !== null && chart.visible[hovered] && <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1 px-1 font-mono text-[9px] uppercase tracking-wider text-muted-foreground">Focused candle <span className="text-foreground">{new Date(chart.visible[hovered].timestamp).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' })}</span><span>Volume <strong className="text-foreground">{formatCompact(chart.visible[hovered].volume)}</strong></span></div>}
     </div>
   );
 }
@@ -156,10 +250,11 @@ function PriceChart({ candles, levels, currency }: { candles: FinanceCandle[]; l
 function Home() {
   const [draftSymbol, setDraftSymbol] = useState('RELIANCE.NS');
   const [activeSymbol, setActiveSymbol] = useState('RELIANCE.NS');
-  const [range, setRange] = useState<GetFinanceHistoryRange>('1mo');
+  const [range, setRange] = useState<GetFinanceHistoryRange>('3mo');
   const [interval, setInterval] = useState<GetFinanceHistoryInterval>('1d');
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [showLevels, setShowLevels] = useState(true);
+  const [wideChart, setWideChart] = useState(true);
   const [mobileRail, setMobileRail] = useState(false);
   const [activeRail, setActiveRail] = useState('Chart');
   const [now, setNow] = useState(() => Date.now());
@@ -177,7 +272,7 @@ function Home() {
       refetchInterval: autoRefresh ? QUOTE_REFRESH_MS : false,
       refetchIntervalInBackground: true,
       retry: 2,
-      retryDelay: (attempt) => Math.min(1_000 * 2 ** attempt, 4_000),
+      retryDelay: (attempt: number) => Math.min(1_000 * 2 ** attempt, 4_000),
     },
   });
   const historyQuery = useGetFinanceHistory(activeSymbol, historyParams, {
@@ -187,7 +282,7 @@ function Home() {
       refetchInterval: autoRefresh ? HISTORY_REFRESH_MS : false,
       refetchIntervalInBackground: true,
       retry: 2,
-      retryDelay: (attempt) => Math.min(1_000 * 2 ** attempt, 4_000),
+      retryDelay: (attempt: number) => Math.min(1_000 * 2 ** attempt, 4_000),
     },
   });
   const healthQuery = useHealthCheck({
@@ -345,20 +440,20 @@ function Home() {
               </div>
             </section>
 
-            <div className="grid gap-5 xl:grid-cols-[minmax(0,1fr)_320px]">
+             <div className={`grid gap-5 ${wideChart ? 'xl:grid-cols-1' : 'xl:grid-cols-[minmax(0,1fr)_320px]'}`}>
               <section className="animate-rise delay-2 min-w-0 rounded-lg border border-border bg-card shadow-[0_8px_30px_hsl(221_33%_16%/.04)]" data-testid="card-price-chart">
                 <div className="flex items-center justify-between border-b border-border px-4 py-3">
                   <div className="flex items-center gap-2"><BarChart3 className="h-4 w-4 text-[hsl(var(--primary))]" /><h2 className="font-display text-sm font-semibold">Price structure</h2><span className="font-mono text-[10px] text-muted-foreground">{candles.length ? `${candles.length} candles` : 'OHLC'}</span></div>
                   <div className="flex items-center gap-3 font-mono text-[9px] uppercase tracking-wider text-muted-foreground"><span className="flex items-center gap-1.5"><span className="h-2 w-2 rounded-sm bg-[hsl(var(--primary))]" /> Up</span><span className="flex items-center gap-1.5"><span className="h-2 w-2 rounded-sm bg-[hsl(var(--destructive))]" /> Down</span></div>
                 </div>
-                 <div className="terminal-grid p-3 md:p-5">{isHistoryLoading ? <ChartSkeleton /> : historyQuery.isError && !historyHasData ? <div className="flex h-[420px] flex-col items-center justify-center text-center" data-testid="error-history"><CircleAlert className="mb-3 h-8 w-8 text-[hsl(var(--destructive))]" /><p className="font-display text-sm font-semibold">History unavailable</p><p className="mt-1 max-w-xs text-xs text-muted-foreground">The data provider did not return candles for {activeSymbol}.</p><button type="button" onClick={() => void historyQuery.refetch()} className="mt-4 rounded-md border border-border bg-card px-3 py-2 font-mono text-[10px] font-semibold uppercase tracking-wider hover:bg-muted" data-testid="button-retry-history">Retry history</button></div> : candles.length === 0 ? <ChartEmpty message="Choose another range or instrument to build the price map." /> : <PriceChart candles={candles} levels={showLevels ? levels : []} currency={currency} />}</div>
+                  <div className="terminal-grid p-3 md:p-5">{isHistoryLoading ? <ChartSkeleton /> : historyQuery.isError && !historyHasData ? <div className="flex h-[420px] flex-col items-center justify-center text-center" data-testid="error-history"><CircleAlert className="mb-3 h-8 w-8 text-[hsl(var(--destructive))]" /><p className="font-display text-sm font-semibold">History unavailable</p><p className="mt-1 max-w-xs text-xs text-muted-foreground">The data provider did not return candles for {activeSymbol}.</p><button type="button" onClick={() => void historyQuery.refetch()} className="mt-4 rounded-md border border-border bg-card px-3 py-2 font-mono text-[10px] font-semibold uppercase tracking-wider hover:bg-muted" data-testid="button-retry-history">Retry history</button></div> : candles.length === 0 ? <ChartEmpty message="Choose another range or instrument to build the price map." /> : <PriceChart candles={candles} levels={showLevels ? levels : []} currency={currency} wide={wideChart} onToggleWide={() => setWideChart((current) => !current)} />}</div>
                 <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border px-4 py-3">
                    <div className="flex items-center gap-2 font-mono text-[10px] text-muted-foreground"><Activity className="h-3.5 w-3.5 text-[hsl(var(--chart-5))]" /><span data-testid="text-last-candle">{lastCandle?.timestamp ? `Last candle ${new Date(lastCandle.timestamp).toLocaleString('en-IN', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })}` : 'Waiting for candle close'}{historyQuery.isFetching ? ' · syncing' : ''}</span></div>
                    <div className="flex items-center gap-3 font-mono text-[10px] text-muted-foreground"><span>Auto levels {showLevels ? 'on' : 'off'}</span><span className="h-1 w-1 rounded-full bg-[hsl(var(--accent))]" /><span>{autoRefresh ? `Quote ${QUOTE_REFRESH_MS / 1_000}s · chart ${HISTORY_REFRESH_MS / 1_000}s` : 'Manual refresh'}</span></div>
                 </div>
               </section>
 
-              <aside className="animate-rise delay-3 space-y-5">
+               <aside className={`animate-rise delay-3 space-y-5 ${wideChart ? 'xl:grid xl:grid-cols-2 xl:gap-5 xl:space-y-0' : ''}`}>
                 <section className="rounded-lg border border-[hsl(var(--primary)/.32)] bg-[hsl(var(--sidebar))] p-4 text-[hsl(var(--sidebar-accent-foreground))] shadow-[0_12px_35px_hsl(220_36%_17%/.14)]" data-testid="card-trade-plan">
                   <div className="mb-5 flex items-start justify-between"><div><div className="mb-2 flex items-center gap-2"><Target className="h-4 w-4 text-[hsl(var(--accent))]" /><span className="font-mono text-[10px] font-semibold uppercase tracking-[.18em] text-[hsl(var(--sidebar-primary))]">Trade map</span></div><h2 className="font-display text-xl font-bold tracking-tight">Long on reclaim</h2></div><span className="rounded border border-[hsl(var(--sidebar-primary)/.4)] px-2 py-1 font-mono text-[9px] uppercase tracking-widest text-[hsl(var(--sidebar-primary))]" data-testid="status-setup">Watching</span></div>
                   <div className="space-y-3">{levels.length ? levels.map((level) => <div className="flex items-center justify-between border-b border-[hsl(var(--sidebar-border))] pb-3 last:border-0 last:pb-0" key={level.label} data-testid={`level-${level.label.toLowerCase()}`}><div><p className="font-mono text-[9px] uppercase tracking-[.16em] text-[hsl(var(--sidebar-foreground))]">{level.label}</p><p className={`mt-1 font-mono text-base font-semibold ${level.tone === 'coral' ? 'text-[hsl(4 78% 67%)]' : level.tone === 'amber' ? 'text-[hsl(var(--accent))]' : 'text-[hsl(var(--sidebar-primary))]'}`}>{formatPrice(level.price, currency)}</p></div><span className="font-mono text-[9px] text-[hsl(var(--sidebar-foreground))]">{level.label === 'STOP' ? 'invalidates' : level.label === 'ENTRY' ? 'trigger' : 'objective'}</span></div>) : <div className="rounded border border-dashed border-[hsl(var(--sidebar-border))] p-3 text-xs text-[hsl(var(--sidebar-foreground))]">Levels appear when candle history is available.</div>}</div>

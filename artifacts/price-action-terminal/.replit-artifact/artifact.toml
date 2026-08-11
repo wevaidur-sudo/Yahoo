@@ -1,0 +1,28 @@
+kind = "web"
+previewPath = "/"
+title = "Price Action Terminal"
+description = "A focused price action trading terminal for Indian and global markets, with live Yahoo Finance candles, automatic support and resistance levels, and charted trade setups for intraday and scalping decisions."
+version = "1.0.0"
+id = "artifacts/price-action-terminal"
+router = "path"
+
+[[services]]
+name = "web"
+paths = [ "/" ]
+localPort = 18169
+
+[services.development]
+run = "pnpm --filter @workspace/price-action-terminal run dev"
+
+[services.production]
+build = [ "pnpm", "--filter", "@workspace/price-action-terminal", "run", "build" ]
+serve = "static"
+publicDir = "artifacts/price-action-terminal/dist/public"
+
+[[services.production.rewrites]]
+from = "/*"
+to = "/index.html"
+
+[services.env]
+PORT = "18169"
+BASE_PATH = "/"

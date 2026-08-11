@@ -1,15 +1,13 @@
-# [Project name]
+# Yahoo Finance Scraper
 
-_Replace the heading above with the project's name, and this line with one sentence describing what this app does for users._
+An API service that fetches current quotes and historical OHLCV candles from Yahoo Finance.
 
 ## Run & Operate
 
-- `pnpm --filter @workspace/api-server run dev` — run the API server (port 5000)
+- `pnpm --filter @workspace/api-server run dev` — run the API server
 - `pnpm run typecheck` — full typecheck across all packages
 - `pnpm run build` — typecheck + build all packages
 - `pnpm --filter @workspace/api-spec run codegen` — regenerate API hooks and Zod schemas from the OpenAPI spec
-- `pnpm --filter @workspace/db run push` — push DB schema changes (dev only)
-- Required env: `DATABASE_URL` — Postgres connection string
 
 ## Stack
 
@@ -22,15 +20,21 @@ _Replace the heading above with the project's name, and this line with one sente
 
 ## Where things live
 
-_Populate as you build — short repo map plus pointers to the source-of-truth file for DB schema, API contracts, theme files, etc._
+- `lib/api-spec/openapi.yaml` — source of truth for the quote and history API contracts
+- `artifacts/api-server/src/routes/finance.ts` — Yahoo Finance fetching, normalization, caching, and error handling
+- `lib/api-client-react/src/generated/` — generated React Query client types and hooks
+- `lib/api-zod/src/generated/` — generated server-side validation schemas
 
 ## Architecture decisions
 
-_Populate as you build — non-obvious choices a reader couldn't infer from the code (3-5 bullets)._
+- Uses Yahoo Finance's public chart endpoint to return normalized JSON without requiring an API key.
+- Keeps short in-memory caches to reduce upstream requests while keeping quote and history data reasonably fresh.
+- Validates ticker symbols and history query values through the OpenAPI-generated Zod schemas.
 
 ## Product
 
-_Describe the high-level user-facing capabilities of this app once they exist._
+- `GET /api/finance/quote/:symbol` returns the latest price snapshot and day metrics.
+- `GET /api/finance/history/:symbol?range=1mo&interval=1d` returns normalized OHLCV candles.
 
 ## User preferences
 
@@ -38,7 +42,8 @@ _Populate as you build — explicit user instructions worth remembering across s
 
 ## Gotchas
 
-_Populate as you build — sharp edges, "always run X before Y" rules._
+- Yahoo Finance is an upstream public data source; upstream availability and throttling can affect requests.
+- Re-run API codegen after changing `lib/api-spec/openapi.yaml`.
 
 ## Pointers
 

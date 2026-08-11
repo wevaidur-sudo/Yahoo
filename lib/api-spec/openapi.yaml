@@ -10,6 +10,8 @@ servers:
 tags:
   - name: health
     description: Health operations
+  - name: finance
+    description: Yahoo Finance market data
 paths:
   /healthz:
     get:
@@ -24,7 +26,96 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/HealthStatus"
+  /finance/quote/{symbol}:
+    get:
+      operationId: getFinanceQuote
+      tags: [finance]
+      summary: Get a current Yahoo Finance quote
+      description: Fetches the latest quote snapshot for a ticker symbol from Yahoo Finance.
+      parameters:
+        - $ref: "#/components/parameters/Symbol"
+      responses:
+        "200":
+          description: Current quote
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FinanceQuote"
+        "400":
+          description: Invalid ticker symbol
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: Ticker not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "502":
+          description: Yahoo Finance upstream error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /finance/history/{symbol}:
+    get:
+      operationId: getFinanceHistory
+      tags: [finance]
+      summary: Get historical Yahoo Finance candles
+      description: Fetches historical OHLCV candles for a ticker symbol from Yahoo Finance.
+      parameters:
+        - $ref: "#/components/parameters/Symbol"
+        - name: range
+          in: query
+          required: false
+          schema:
+            type: string
+            default: 1mo
+            enum: [1d, 5d, 1mo, 3mo, 6mo, 1y, 2y, 5y, 10y, ytd, max]
+        - name: interval
+          in: query
+          required: false
+          schema:
+            type: string
+            default: 1d
+            enum: [1m, 2m, 5m, 15m, 30m, 60m, 90m, 1h, 1d, 5d, 1wk, 1mo, 3mo]
+      responses:
+        "200":
+          description: Historical candles
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FinanceHistory"
+        "400":
+          description: Invalid request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: Ticker not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "502":
+          description: Yahoo Finance upstream error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
 components:
+  parameters:
+    Symbol:
+      name: symbol
+      in: path
+      required: true
+      description: Yahoo Finance ticker symbol, for example AAPL or BTC-USD
+      schema:
+        type: string
+        pattern: "^[A-Za-z0-9=^._-]{1,20}$"
   schemas:
     HealthStatus:
       type: object
@@ -33,4 +124,89 @@ components:
           type: string
       required:
         - status
+    Error:
+      type: object
+      properties:
+        error:
+          type: string
+      required:
+        - error
+    FinanceQuote:
+      type: object
+      properties:
+        symbol:
+          type: string
+        exchange:
+          type: ["string", "null"]
+        quoteType:
+          type: ["string", "null"]
+        currency:
+          type: ["string", "null"]
+        price:
+          type: ["number", "null"]
+        change:
+          type: ["number", "null"]
+        changePercent:
+          type: ["number", "null"]
+        dayHigh:
+          type: ["number", "null"]
+        dayLow:
+          type: ["number", "null"]
+        open:
+          type: ["number", "null"]
+        previousClose:
+          type: ["number", "null"]
+        volume:
+          type: ["number", "null"]
+        marketTime:
+          type: ["string", "null"]
+      required:
+        - symbol
+        - exchange
+        - quoteType
+        - currency
+        - price
+        - change
+        - changePercent
+        - dayHigh
+        - dayLow
+        - open
+        - previousClose
+        - volume
+        - marketTime
+    FinanceCandle:
+      type: object
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        open:
+          type: ["number", "null"]
+        high:
+          type: ["number", "null"]
+        low:
+          type: ["number", "null"]
+        close:
+          type: ["number", "null"]
+        volume:
+          type: ["number", "null"]
+      required: [timestamp, open, high, low, close, volume]
+    FinanceHistory:
+      type: object
+      properties:
+        symbol:
+          type: string
+        exchange:
+          type: ["string", "null"]
+        currency:
+          type: ["string", "null"]
+        interval:
+          type: string
+        range:
+          type: string
+        candles:
+          type: array
+          items:
+            $ref: "#/components/schemas/FinanceCandle"
+      required: [symbol, exchange, currency, interval, range, candles]
 
